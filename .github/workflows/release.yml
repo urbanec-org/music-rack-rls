@@ -1,0 +1,154 @@
+name: Release APK
+
+# Builds the signed release APK of the private repository urbanec-org/music-rack and publishes it here.
+# The app reads its updates from the releases of this repository.
+#
+# THIS REPOSITORY IS PUBLIC, and so are its logs, caches and artifacts. Therefore:
+#  - the workflow starts only by hand (needs write access); never add pull_request or pull_request_target,
+#  - Gradle output is not printed (gradle-quiet.sh), it can quote the private code,
+#  - no caches and no artifacts are stored,
+#  - only GitHub's own actions are used, pinned to a commit.
+#
+# Started from the private repository (its workflow "Dispatch release") or by hand. After the release is created
+# here, "Publish release" is started in urbanec-org/music-rack: it tags the built commit and keeps a copy.
+#
+# Secrets: SHELF_RLS_TOKEN (the one fine-grained token of both repos (urbanec-org/music-rack, music-rack-rls): Contents: read-only to get the code,
+# Actions: read and write to start "Publish release"; it cannot change code),
+# ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# Releases never overlap, so two quick runs cannot pick the same version number.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 📦 Build & release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      # Creating the release and its tag in this repository.
+      contents: write
+    env:
+      SOURCE_REPO: urbanec-org/music-rack
+      # Certificate of every Music Rack release (repository variable, set by scripts/release-signing.ps1 in music-rack).
+      # Another key could not update installed apps.
+      CERT_SHA256: ${{ vars.CERT_SHA256 }}
+    steps:
+      - name: 🛑 Only from master
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Releases are built from master only (this run: $GITHUB_REF)."
+            exit 1
+          fi
+
+      - name: 🔐 Check that all secrets are set
+        env:
+          SHELF_RLS_TOKEN: ${{ secrets.SHELF_RLS_TOKEN }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=0
+          if ! [[ "${{ vars.CERT_SHA256 }}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Repository variable CERT_SHA256 (signing certificate SHA-256, lowercase hex) is missing."
+            MISSING=1
+          fi
+          for v in SHELF_RLS_TOKEN ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Repository secret $v is missing."
+              MISSING=1
+            fi
+          done
+          exit "$MISSING"
+
+      - name: 🚚 Get the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: 🚚 Get the app's code (private)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: master
+          token: ${{ secrets.SHELF_RLS_TOKEN }}
+          path: source
+          # Shared core (shelf-app-core) is a private submodule: the token needs read access to it as well.
+          submodules: true
+          # Full history and tags: the version number and the release notes come from them.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🏷️ Pick the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/release/pick-version.sh source
+
+      - name: ☕ Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 🧪 Unit tests
+        run: bash .github/release/gradle-quiet.sh source test
+
+      - name: 🏗️ Build signed release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          bash .github/release/gradle-quiet.sh source :app:assembleRelease \
+            -PappVersionName="$VERSION" -PappVersionCode="$VERSION_CODE"
+
+      - name: ✍️ Verify signature and name the APK
+        run: |
+          APK="$(find source/app/build/outputs/apk/release -name '*.apk' ! -name '*unsigned*' | head -1)"
+          if [ -z "$APK" ]; then
+            echo "::error::No signed APK found."
+            exit 1
+          fi
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          CERTS="$("$APKSIGNER" verify --print-certs "$APK")"
+          if ! grep -qi "certificate SHA-256 digest: $CERT_SHA256" <<< "$CERTS"; then
+            echo "::error::The APK is signed with a different key than the earlier releases."
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK" "dist/MusicRack-$VERSION.apk"
+          (cd dist && sha256sum "MusicRack-$VERSION.apk" > "MusicRack-$VERSION.apk.sha256")
+          # The next release lists the changes since this commit.
+          echo "$SOURCE_COMMIT" > dist/source-commit.txt
+
+      - name: 🚀 Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" \
+            "dist/MusicRack-$VERSION.apk" \
+            "dist/MusicRack-$VERSION.apk.sha256" \
+            dist/source-commit.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target master \
+            --title "Music Rack $VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --latest
+
+      - name: 🏷️ Ask the private repository to tag and copy the release
+        env:
+          GH_TOKEN: ${{ secrets.SHELF_RLS_TOKEN }}
+        run: |
+          gh workflow run publish_release.yml --repo "$SOURCE_REPO" --ref master \
+            -f version="$VERSION" -f commit="$SOURCE_COMMIT"
